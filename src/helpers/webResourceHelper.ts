@@ -449,7 +449,7 @@ export class WebResourceHelper {
                             let wrId = await this.dvHelper.createWebResource(wr);
                             if (wrId) {
                                 wrId = extractGuid(wrId)!;
-                                this.dvHelper.addWRToSolution(solutionUniqueName, wrId);
+                                await this.dvHelper.addWRToSolution(solutionUniqueName, wrId);
                                 wr.webresourceid = wrId;
                                 id = wrId;
                                 wrReturn = wr;
@@ -462,7 +462,7 @@ export class WebResourceHelper {
                     vscode.window.showInformationMessage(`${fileName} uploaded.`);
                     return wrReturn;
                 } catch (error) {
-                    vscode.window.showErrorMessage(ErrorMessages.wrUploadError);
+                    vscode.window.showErrorMessage(error instanceof Error && error.message ? `${ErrorMessages.wrUploadError} ${error.message}` : ErrorMessages.wrUploadError);
                     console.error("Error uploading web resource:", error);
                     throw error;
                 }
