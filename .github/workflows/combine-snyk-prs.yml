@@ -1,0 +1,53 @@
+name: Combine Snyk PRs
+
+# Gathers open Snyk upgrade PRs into one PR against the default branch and
+# closes the Snyk PRs it combined. The combined PR is never merged
+# automatically. See .github/scripts/combine-snyk-prs.mjs for the details.
+
+on:
+    schedule:
+        - cron: "17 11 * * *" # daily
+    pull_request:
+        types: [opened, reopened]
+    workflow_dispatch:
+
+permissions:
+    contents: write
+    pull-requests: write
+
+concurrency:
+    group: combine-snyk-prs
+    cancel-in-progress: false
+
+jobs:
+    combine:
+        # On pull_request, only react to Snyk branches in this repo (never forks).
+        if: github.event_name != 'pull_request' || (startsWith(github.head_ref, 'snyk-') && github.event.pull_request.head.repo.full_name == github.repository)
+        runs-on: ubuntu-latest
+        steps:
+            - name: Wait for Snyk to finish opening its PRs
+              if: github.event_name == 'pull_request'
+              run: sleep 180
+
+            - uses: actions/checkout@v4
+              with:
+                  ref: ${{ github.event.repository.default_branch }}
+                  # A personal access token lets CI run on the combined PR;
+                  # PRs opened with the default token don't trigger workflows.
+                  token: ${{ secrets.COMBINE_PRS_TOKEN || github.token }}
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+
+            - name: Enable pnpm and yarn
+              run: corepack enable
+
+            - name: Combine Snyk PRs
+              env:
+                  GH_TOKEN: ${{ secrets.COMBINE_PRS_TOKEN || github.token }}
+                  BASE_BRANCH: ${{ github.event.repository.default_branch }}
+              run: |
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  node .github/scripts/combine-snyk-prs.mjs
