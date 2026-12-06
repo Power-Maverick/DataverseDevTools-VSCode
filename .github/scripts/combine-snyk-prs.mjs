@@ -21,6 +21,9 @@ import path from "node:path";
 const REPO = process.env.GITHUB_REPOSITORY;
 const BASE = process.env.BASE_BRANCH;
 const DRY_RUN = process.env.DRY_RUN === "1";
+// BUMP_VERSION=patch also bumps the patch version of every package.json whose
+// dependencies change (PPTB-Tools publishes each tool by its version).
+const BUMP_VERSION = process.env.BUMP_VERSION === "patch";
 const BRANCH = "snyk/combined-upgrades";
 const TITLE = "[Snyk] Combined dependency upgrades";
 const ROWS_START = "<!-- snyk-combined:rows:start -->";
@@ -67,7 +70,20 @@ function compare(a, b) {
     if (a.pre === b.pre) return 0;
     if (!a.pre) return 1;
     if (!b.pre) return -1;
-    return a.pre < b.pre ? -1 : 1;
+    // SemVer: compare dot-separated identifiers; numeric ones numerically and
+    // below alphanumeric ones; a shorter list of equal identifiers is lower.
+    const pa = a.pre.slice(1).split(".");
+    const pb = b.pre.slice(1).split(".");
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+        if (pa[i] === undefined) return -1;
+        if (pb[i] === undefined) return 1;
+        const na = /^\d+$/.test(pa[i]);
+        const nb = /^\d+$/.test(pb[i]);
+        if (na && nb && Number(pa[i]) !== Number(pb[i])) return Number(pa[i]) - Number(pb[i]);
+        if (na !== nb) return na ? -1 : 1;
+        if (!na && pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+    }
+    return 0;
 }
 
 // --- read what each Snyk PR changes -----------------------------------------
@@ -93,6 +109,11 @@ function readSnykChanges(pr) {
                 changes.push({ file: f.filename, field, name, from, to });
             }
         }
+        // Only version bumps are carried over, so anything else in the manifest
+        // (scripts, removed packages, other fields) keeps the PR open.
+        const rest = structuredClone(b);
+        for (const ch of changes.filter((c) => c.file === f.filename)) rest[ch.field][ch.name] = ch.from;
+        if (JSON.stringify(rest) !== JSON.stringify(a)) return { reason: `it changes more than dependency versions in ${f.filename}` };
     }
     if (!changes.length) return { reason: "no package.json version change was found in it" };
     return { changes };
@@ -112,13 +133,7 @@ function regenerateLockfile({ dir, lock }) {
     const opts = { cwd: dir };
     if (lock === "pnpm-lock.yaml") return run("pnpm", ["install", "--lockfile-only", "--ignore-scripts"], opts);
     if (lock === "yarn.lock") return run("yarn", ["install", "--ignore-scripts"], opts);
-    const npmArgs = ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"];
-    try {
-        return run("npm", npmArgs, opts);
-    } catch (e) {
-        if (!String(e.stderr || "").includes("ERESOLVE")) throw e;
-        return run("npm", [...npmArgs, "--legacy-peer-deps"], opts);
-    }
+    return run("npm", ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], opts);
 }
 
 function alreadyCommented(number) {
@@ -134,25 +149,32 @@ const snykPrs = pulls
 log(`Open Snyk PRs: ${snykPrs.map((p) => "#" + p.number).join(", ") || "none"}`);
 if (!snykPrs.length) process.exit(0);
 
+// The combined branch is rebuilt from the latest default branch on every run,
+// replaying the Snyk PRs it already holds (listed in its body) plus new ones.
+// That keeps it in sync with the default branch without merging lockfiles.
 const combinedPr = pulls.find((p) => p.head?.repo?.full_name === REPO && p.head.ref === BRANCH && p.base.ref === BASE);
-const fetchBranch = (b) => git("fetch", "--depth=1", "origin", `+refs/heads/${b}:refs/remotes/origin/${b}`);
-fetchBranch(BASE);
-if (combinedPr) {
-    fetchBranch(BRANCH);
-    git("checkout", "-B", BRANCH, `origin/${BRANCH}`);
-} else {
-    git("checkout", "-B", BRANCH, `origin/${BASE}`);
-}
+const rowsOf = (body) => {
+    const i = body.indexOf(ROWS_START);
+    const j = body.indexOf(ROWS_END);
+    return i >= 0 && j > i ? body.slice(i + ROWS_START.length, j) : "";
+};
+const openNumbers = new Set(snykPrs.map((p) => p.number));
+const earlierNumbers = combinedPr ? [...new Set([...rowsOf(combinedPr.body || "").matchAll(/^\| #(\d+) \|/gm)].map((m) => Number(m[1])))] : [];
+const earlierPrs = earlierNumbers.filter((n) => !openNumbers.has(n)).map((n) => ({ ...ghJson("api", `repos/${REPO}/pulls/${n}`), earlier: true }));
+const allPrs = [...earlierPrs, ...snykPrs].sort((a, b) => a.number - b.number);
+
+git("fetch", "--depth=1", "origin", `+refs/heads/${BASE}:refs/remotes/origin/${BASE}`);
+git("checkout", "-B", BRANCH, `origin/${BASE}`);
 
 const leftOpen = []; // { pr, reason }
 const candidates = []; // { pr, changes }
-for (const pr of snykPrs) {
+for (const pr of allPrs) {
     const res = readSnykChanges(pr);
     if (res.reason) leftOpen.push({ pr, reason: res.reason });
     else candidates.push({ pr, changes: res.changes });
 }
 
-// Check every change against the branch before touching anything.
+// Check every change against the default branch before touching anything.
 const pkgCache = new Map();
 const loadPkg = (file) => {
     if (!pkgCache.has(file)) pkgCache.set(file, existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null);
@@ -176,13 +198,14 @@ for (const c of candidates) {
 // Group by lockfile so one failing install only holds back its own PRs.
 const groups = new Map();
 for (const c of applicable) {
-    const keys = [...new Set(c.changes.map((ch) => JSON.stringify(lockDirFor(ch.file))))];
-    const key = keys.length === 1 ? keys[0] : keys.sort().join("|");
+    const keys = [...new Set(c.changes.map((ch) => JSON.stringify(lockDirFor(ch.file))))].sort();
+    const key = keys.join("|");
     if (!groups.has(key)) groups.set(key, { locks: keys.map((k) => JSON.parse(k)), items: [] });
     groups.get(key).items.push(c);
 }
 
 const included = []; // { pr, rows: [{ file, name, from, to, status }] }
+const bumps = []; // { file, from, to }
 for (const { locks, items } of groups.values()) {
     const touched = new Set();
     const groupRows = [];
@@ -198,14 +221,20 @@ for (const { locks, items } of groups.values()) {
                 touched.add(ch.file);
                 rows.push({ file: ch.file, name: ch.name, from: curRaw, to: cur.prefix + to.bare, status: "upgraded" });
             } else {
-                rows.push({ file: ch.file, name: ch.name, from: ch.from, to: ch.to, status: `already ${pkg[ch.field][ch.name]}` });
+                rows.push({ file: ch.file, name: ch.name, from: ch.from, to: ch.to, status: `already ${curRaw}` });
             }
         }
         groupRows.push({ pr: c.pr, rows });
     }
-    // The newest version of a package wins, so rows that ended up superseded by
-    // another PR in this run still count as included.
+    const groupBumps = [];
     for (const file of touched) {
+        const pkg = pkgCache.get(file);
+        const v = BUMP_VERSION && typeof pkg.version === "string" ? parseVersion(pkg.version) : null;
+        if (v && !v.prefix && !v.pre) {
+            const next = `${v.nums[0]}.${v.nums[1]}.${v.nums[2] + 1}`;
+            groupBumps.push({ file, from: pkg.version, to: next });
+            pkg.version = next;
+        }
         const original = readFileSync(file, "utf8");
         const indent = original.match(/^[ \t]+(?=")/m)?.[0] || "  ";
         if (!DRY_RUN) writeFileSync(file, JSON.stringify(pkgCache.get(file), null, indent) + (original.endsWith("\n") ? "\n" : ""));
@@ -213,6 +242,7 @@ for (const { locks, items } of groups.values()) {
     try {
         if (!DRY_RUN && touched.size) for (const lock of locks) regenerateLockfile(lock);
         included.push(...groupRows);
+        bumps.push(...groupBumps);
     } catch (e) {
         const msg = String(e.stderr || e.message).trim().split("\n").slice(-6).join("\n");
         log(`Lockfile update failed in ${locks.map((l) => l.dir).join(", ")}:\n${msg}`);
@@ -222,47 +252,63 @@ for (const { locks, items } of groups.values()) {
     }
 }
 
+const newlyIncluded = included.filter((i) => !i.pr.earlier);
+const dropped = leftOpen.filter((l) => l.pr.earlier);
+const stillOpen = leftOpen.filter((l) => !l.pr.earlier);
 log(`Combining: ${included.map((i) => "#" + i.pr.number).join(", ") || "none"}`);
-log(`Leaving open: ${leftOpen.map((l) => `#${l.pr.number} (${l.reason.split("\n")[0]})`).join("; ") || "none"}`);
+log(`Leaving open: ${stillOpen.map((l) => `#${l.pr.number} (${l.reason.split("\n")[0]})`).join("; ") || "none"}`);
+if (dropped.length) log(`Dropped from the combined PR: ${dropped.map((l) => `#${l.pr.number} (${l.reason.split("\n")[0]})`).join("; ")}`);
 if (DRY_RUN) {
     for (const i of included) for (const r of i.rows) log(`  #${i.pr.number} ${r.file} ${r.name} ${r.from} -> ${r.to} (${r.status})`);
     process.exit(0);
 }
 
 let prNumber = combinedPr?.number;
-if (included.length) {
-    const changed = git("status", "--porcelain").trim();
-    if (changed) {
+if (newlyIncluded.length || dropped.length) {
+    if (git("status", "--porcelain").trim()) {
         git("add", "-A");
         git("commit", "-m", `chore(deps): combine Snyk upgrades (${included.map((i) => "#" + i.pr.number).join(", ")})`);
-        if (process.env.LOCAL_ONLY === "1") process.exit(0);
-        git("push", ...(combinedPr ? [] : ["--force"]), "origin", `HEAD:refs/heads/${BRANCH}`);
     }
+    const hasChanges = git("rev-parse", "HEAD").trim() !== git("rev-parse", `origin/${BASE}`).trim();
+    if (process.env.LOCAL_ONLY === "1") process.exit(0);
+
     const rowsMd = included
         .flatMap((i) => i.rows.map((r) => `| #${i.pr.number} | \`${r.name}\` | ${r.from} → ${r.to} | \`${r.file}\` | ${r.status} |`))
         .join("\n");
-    if (combinedPr) {
-        const body = combinedPr.body || "";
-        const newBody = body.includes(ROWS_END) ? body.replace(ROWS_END, `${rowsMd}\n${ROWS_END}`) : `${body}\n\n${rowsMd}`;
-        if (changed || newBody !== body) gh("api", "-X", "PATCH", `repos/${REPO}/pulls/${prNumber}`, "-f", `body=${newBody}`);
-    } else if (changed) {
-        const body = [
-            "Snyk's upgrade PRs, combined into one so they can be reviewed and merged together.",
-            "",
-            "Each package is set to the newest version any Snyk PR asked for, and the lockfile is regenerated. The original Snyk PRs are closed with a link here. This PR is never merged automatically.",
-            "",
-            "| Snyk PR | Package | Version | File | Result |",
-            "| --- | --- | --- | --- | --- |",
-            ROWS_START,
-            rowsMd,
-            ROWS_END,
-            "",
-            "_Opened by the Combine Snyk PRs workflow._",
-        ].join("\n");
-        const created = ghJson("api", "-X", "POST", `repos/${REPO}/pulls`, "-f", `title=${TITLE}`, "-f", `head=${BRANCH}`, "-f", `base=${BASE}`, "-f", `body=${body}`);
-        prNumber = created.number;
+    const bumpsMd = bumps.length ? ["", "**Version bumps:**", ...bumps.map((b) => `- \`${b.file}\`: ${b.from} → ${b.to}`)] : [];
+    const droppedMd = dropped.length
+        ? ["", "**No longer included:**", ...dropped.map((l) => `- #${l.pr.number}: ${l.reason.split("\n")[0]}`)]
+        : [];
+    const body = [
+        "Snyk's upgrade PRs, combined into one so they can be reviewed and merged together.",
+        "",
+        `Each package is set to the newest version any Snyk PR asked for, on top of the latest \`${BASE}\`, and the lockfile is regenerated. The original Snyk PRs are closed with a link here. This PR is never merged automatically.`,
+        "",
+        "| Snyk PR | Package | Version | File | Result |",
+        "| --- | --- | --- | --- | --- |",
+        ROWS_START,
+        rowsMd,
+        ROWS_END,
+        ...bumpsMd,
+        ...droppedMd,
+        "",
+        "_Opened by the Combine Snyk PRs workflow._",
+    ].join("\n");
+
+    if (hasChanges) {
+        git("push", "--force", "origin", `HEAD:refs/heads/${BRANCH}`);
+        if (combinedPr) {
+            gh("api", "-X", "PATCH", `repos/${REPO}/pulls/${prNumber}`, "-f", `body=${body}`);
+        } else {
+            prNumber = ghJson("api", "-X", "POST", `repos/${REPO}/pulls`, "-f", `title=${TITLE}`, "-f", `head=${BRANCH}`, "-f", `base=${BASE}`, "-f", `body=${body}`).number;
+        }
+    } else if (combinedPr) {
+        gh("api", "-X", "POST", `repos/${REPO}/issues/${prNumber}/comments`, "-f", `body=Every upgrade here is already on \`${BASE}\`. Closing this PR.`);
+        gh("api", "-X", "PATCH", `repos/${REPO}/pulls/${prNumber}`, "-f", "state=closed");
+        prNumber = undefined;
     }
-    for (const i of included) {
+
+    for (const i of newlyIncluded) {
         const note = prNumber
             ? `Combined into #${prNumber} with the other Snyk upgrades. Closing this PR; review and merge #${prNumber} instead.`
             : `Every upgrade in this PR is already on \`${BASE}\`. Closing it.`;
@@ -271,13 +317,14 @@ if (included.length) {
     }
 }
 
-for (const l of leftOpen) {
+for (const l of stillOpen) {
     if (alreadyCommented(l.pr.number)) continue;
     gh("api", "-X", "POST", `repos/${REPO}/issues/${l.pr.number}/comments`, "-f", `body=${SKIP_MARK}\nLeft out of the combined Snyk PR because ${l.reason}\n\nThis PR stays open for a manual look.`);
 }
 
 summary.push(`Combined PR: ${prNumber ? `#${prNumber}` : "none"}`);
-summary.push(`Combined and closed: ${included.map((i) => "#" + i.pr.number).join(", ") || "none"}`);
-summary.push(`Left open: ${leftOpen.map((l) => `#${l.pr.number}`).join(", ") || "none"}`);
+summary.push(`Newly combined and closed: ${newlyIncluded.map((i) => "#" + i.pr.number).join(", ") || "none"}`);
+summary.push(`Left open: ${stillOpen.map((l) => `#${l.pr.number}`).join(", ") || "none"}`);
+if (dropped.length) summary.push(`Dropped from the combined PR: ${dropped.map((l) => `#${l.pr.number}`).join(", ")}`);
 log(summary.join("\n"));
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join("\n\n") + "\n");
